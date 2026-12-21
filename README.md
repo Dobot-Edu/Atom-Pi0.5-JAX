@@ -2,6 +2,12 @@
 
 [中文](README.zh.md) | [English](README.md)
 
+![OS Ubuntu 22.04](https://img.shields.io/badge/OS-Ubuntu%2022.04-E95420?logo=ubuntu&logoColor=white)
+![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![ML JAX](https://img.shields.io/badge/ML-JAX-6850BD)
+![LeRobot v2.1](https://img.shields.io/badge/LeRobot-v2.1-AC6100?logo=huggingface&logoColor=white)
+![Policy Pi0.5](https://img.shields.io/badge/Policy-Pi0.5-6953B8)
+
 Version V1.0  
 Date 2026-06-09  
 See [X-Trainer-Pi0.5-JAX](https://github.com/Dobot-Edu/X-Trainer-Pi0.5-JAX) for source code.
