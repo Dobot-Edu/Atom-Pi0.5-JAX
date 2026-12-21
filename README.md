@@ -1,125 +1,127 @@
-# Atom 部署 Pi0.5（JAX）手册
+# Deploying Pi0.5 (JAX) on Atom
 
-版本：V1.0  
-日期：2026-06-09  
-代码详情见X-Trainer-Pi0.5-JAX
+[中文](README.zh.md) | [English](README.md)
 
----
-
-## 1. 文档目标
-
-本文档用于指导在人形 Atom 机器人上完成 Pi0.5（JAX）部署、训练和真实机器人推理验证。本文以当前目录下的 `Dobot-PI05-Finetune` 项目代码为准，覆盖以下流程：
-
-1. 部署 OpenPI / Pi0.5（JAX）训练与推理环境。
-2. 将 Atom 采集数据转换为 OpenPI 可读取的 LeRobot v2.1 数据集。
-3. 计算 normalization statistics，并执行 Pi0.5 全参微调或 LoRA 微调。
-4. 启动 OpenPI policy server，通过 Atom real client 控制真实机器人运行推理。
-5. 给出常见问题排查和最小验收清单。
-
+Version V1.0  
+Date 2026-06-09  
+See [X-Trainer-Pi0.5-JAX](https://github.com/Dobot-Edu/X-Trainer-Pi0.5-JAX) for source code.
 
 ---
 
-## 2. 总体架构
+## 1. Objectives
 
-### 2.1 端到端流程
+This guide covers deployment, training and hardware validation on the Atom humanoid using the `Dobot-PI05-Finetune` project.
+
+1. Set up OpenPI and Pi0.5 (JAX) for training and inference.
+2. Convert Atom recordings to LeRobot v2.1 for OpenPI.
+3. Compute normalization statistics and fine-tune all parameters or use LoRA.
+4. Start the OpenPI policy server and run hardware inference with the Atom real client.
+5. Troubleshoot and verify deployment.
+
+
+---
+
+## 2. Architecture
+
+### 2.1 End-to-end workflow
 
 ```text
-Atom 机器人硬件与相机检查
-    -> 遥操作采集 raw collect_data 或 HDF5 episodes
-    -> Atom raw/HDF5 数据转换为 LeRobot v2.1
-    -> OpenPI 读取 LeRobot dataset
-    -> 计算 Atom norm stats
-    -> Pi0.5 全参微调或 LoRA 微调
-    -> 启动 policy server
-    -> Atom real client 连接 server
-    -> DDS 上肢控制与真实机器人推理验证
+Check Atom hardware and cameras
+    -> Record teleoperation as raw collect_data or HDF5 episodes
+    -> Convert Atom data to LeRobot v2.1
+    -> Load the LeRobot dataset in OpenPI
+    -> Compute Atom normalization statistics
+    -> Fine-tune Pi0.5 with all parameters or LoRA
+    -> Start the policy server
+    -> Connect the Atom real client
+    -> Validate upper-body DDS control and hardware inference
 ```
 
-### 2.2 项目分工
+### 2.2 Components
 
-| 模块 | 当前目录 | 职责 |
+| Module | Location | Role |
 |---|---|---|
-| OpenPI / Pi0.5 | `Dobot-PI05-Finetune` | Pi0.5 JAX 模型、训练配置、norm stats、checkpoint、policy server。 |
-| Atom 数据转换 | `Dobot-PI05-Finetune/examples/atom_real` | raw collect_data / HDF5 到 LeRobot v2.1 的转换脚本。 |
-| Atom 推理 client | `Dobot-PI05-Finetune/examples/atom_real/main.py` | 连接 policy server，读取相机和机器人状态，发送 action。 |
-| Atom 环境封装 | `Dobot-PI05-Finetune/examples/atom_real/env.py` | 三路图像、28 维状态、动作平滑和 DDS 控制封装。 |
-| Atom DDS 控制 | `Dobot-PI05-Finetune/examples/atom_real/hardware` | 内置 Atom 上肢和灵巧手 DDS 控制代码。 |
+| OpenPI / Pi0.5 | `Dobot-PI05-Finetune` | JAX model, training configuration, statistics, checkpoints and policy server |
+| Atom conversion | `Dobot-PI05-Finetune/examples/atom_real` | Convert raw collect_data or HDF5 to LeRobot v2.1 |
+| Inference client | `Dobot-PI05-Finetune/examples/atom_real/main.py` | Connect, read images and robot state and send actions |
+| Environment | `Dobot-PI05-Finetune/examples/atom_real/env.py` | Three images, 28 state values, smoothing and DDS control |
+| DDS control | `Dobot-PI05-Finetune/examples/atom_real/hardware` | Built-in upper-body and dexterous hand control |
 
-### 2.3 关键数据契约
+### 2.3 Data contract
 
-| 字段 | 形状 | 含义 |
+| Field | Shape | Meaning |
 |---|---:|---|
-| `observation.state` | `(28,)` | Atom 状态。顺序为 `left_arm(7), left_hand(6), right_arm(7), right_hand(6), head(2)`。 |
-| `action` | `(28,)` | Atom 动作。维度顺序必须与 state 完全一致。 |
-| `observation.images.top` | image | 顶部或全局视角 RGB 图像。 |
-| `observation.images.left_wrist` | image | 左腕相机 RGB 图像，可缺省，但正式部署建议提供。 |
-| `observation.images.right_wrist` | image | 右腕相机 RGB 图像，可缺省，但正式部署建议提供。 |
-| `task` / `prompt` | string | 语言任务描述，训练和推理应保持语义一致。 |
+| `observation.state` | `(28,)` | Atom state ordered as `left_arm(7), left_hand(6), right_arm(7), right_hand(6), head(2)` |
+| `action` | `(28,)` | Atom action in exactly the same order as state |
+| `observation.images.top` | image | Overhead or global RGB |
+| `observation.images.left_wrist` | image | Left wrist RGB, optional but recommended |
+| `observation.images.right_wrist` | image | Right wrist RGB, optional but recommended |
+| `task` / `prompt` | string | Task description with matching meaning during training and inference |
 
-当前 Atom policy transform 位于：
+Atom policy transform
 
 ```text
 Dobot-PI05-Finetune/src/openpi/policies/atom_policy.py
 ```
 
-关键约定：
+Conventions
 
-1. `AtomInputs` 要求 `observation.state` 至少 28 维。
-2. camera key 固定为 `top`、`left_wrist`、`right_wrist`。
-3. 推理时图像会被 resize/pad 到 `224x224`，并转换为 `uint8`。
-4. 训练时只对 14 个手臂关节维度使用 delta action，手部和头部维度保持 absolute action。
+1. `AtomInputs` requires at least 28 values in `observation.state`.
+2. Camera keys are fixed at `top`, `left_wrist` and `right_wrist`.
+3. Inference resizes and pads images to `224x224` and converts to `uint8`.
+4. Training uses deltas only for the 14 arm joints. Hand and head actions remain absolute.
 
 ---
 
-## 3. 硬件和软件前置条件
+## 3. Prerequisites
 
-### 3.1 硬件组成
+### 3.1 Hardware
 
-| 硬件 | 数量 | 用途 |
+| Hardware | Count | Purpose |
 |---|---:|---|
-| Dobot Atom 人形机器人 | 1 | 上肢、灵巧手、头部执行动作。 |
-| 顶部 / 全局相机 | 1 | 提供 `observation.images.top`。可使用 UVC/OpenCV 相机或 RealSense。 |
-| 左腕 RealSense 相机 | 1 | 提供 `observation.images.left_wrist`。 |
-| 右腕 RealSense 相机 | 1 | 提供 `observation.images.right_wrist`。 |
-| GPU 服务器 | 1 | Pi0.5 训练和 policy server 推理。 |
-| 机器人控制机 | 1 | 连接 Atom DDS、相机，并运行 Atom real client。 |
+| Dobot Atom humanoid | 1 | Upper body, hands and head |
+| Overhead or global camera | 1 | `observation.images.top` via UVC/OpenCV or RealSense |
+| Left wrist RealSense | 1 | `observation.images.left_wrist` |
+| Right wrist RealSense | 1 | `observation.images.right_wrist` |
+| GPU server | 1 | Training and policy inference |
+| Control host | 1 | Cameras, Atom DDS and real client |
 
-### 3.2 推荐系统环境
+### 3.2 Recommended system
 
-| 环境 | 建议 |
+| Component | Recommendation |
 |---|---|
 | OS | Ubuntu 22.04。 |
 | Python | Python 3.11。 |
-| GPU | LoRA 微调建议 RTX 4090 级别起步；全参微调建议 A100 80GB / H100 或多卡 FSDP。 |
-| CUDA/JAX | 项目依赖固定为 `jax[cuda12]==0.5.3`。 |
-| 依赖管理 | 使用 `uv`。 |
-| 机器人 runtime | 需要 Atom DDS 运行环境；`cyclonedds` 仅在 `atom-runtime` 依赖组中安装。 |
+| GPU | Start with RTX 4090 class for LoRA. For full tuning use A100 80 GB, H100 or multi-GPU FSDP. |
+| CUDA/JAX | Pinned to `jax[cuda12]==0.5.3` |
+| Dependency management | Use `uv` |
+| Robot runtime | Atom DDS required. `cyclonedds` is installed only with the `atom-runtime` dependency group |
 
-### 3.3 网络约定
+### 3.3 Networking
 
-推荐使用远程推理模式：
+Remote inference is recommended.
 
 ```text
-GPU 服务器：运行 policy server，默认监听 0.0.0.0:8000
-机器人控制机：运行 examples.atom_real.main，通过 websocket 访问 GPU 服务器
+GPU host runs policy server at 0.0.0.0:8000 by default
+Robot host runs examples.atom_real.main over WebSocket
 ```
 
-部署前确认机器人控制机可以访问 GPU 服务器端口：
+Verify that the control host can reach the server port.
 
 ```bash
 ping <policy_server_ip>
 nc -vz <policy_server_ip> 8000
 ```
 
-如果网络有防火墙，需要放行 policy server 的端口，默认是 `8000`。
+If a firewall is present, allow access from the control host to the policy port, default `8000`.
 
 ---
 
-## 4. 环境部署
+## 4. Installation
 
-### 4.1 OpenPI / Pi0.5 环境
+### 4.1 OpenPI and Pi0.5
 
-在训练机或 policy server 机器上：
+On the training or policy host, run the following.
 
 ```bash
 cd /path/to/Dobot-PI05-Finetune
@@ -127,7 +129,7 @@ GIT_LFS_SKIP_SMUDGE=1 uv sync
 GIT_LFS_SKIP_SMUDGE=1 uv pip install -e .
 ```
 
-当前 `pyproject.toml` 的关键依赖包括：
+Key dependencies in `pyproject.toml`
 
 ```text
 Python >= 3.11
@@ -139,21 +141,21 @@ transformers == 4.53.2
 lerobot git rev = 0cf864870cf29f4738d3ade893e6fd13fbd7cdb5
 ```
 
-说明：
+Notes
 
-1. `lerobot` 版本已在 `pyproject.toml` 中固定，不建议随意升级。
-2. 如果要从 `gs://openpi-assets` 下载 base checkpoint，训练机需要能访问 Google Cloud Storage。
-3. 如果不能访问外网，应提前把 `openpi-assets/checkpoints/pi05_base` 下载到本地，并把训练配置中的 `weight_loader` 路径改成本地路径。
+1. The `lerobot` version is pinned in `pyproject.toml`. Avoid arbitrary upgrades.
+2. Downloading the base checkpoint from `gs://openpi-assets` requires Google Cloud Storage connectivity.
+3. Offline, download `openpi-assets/checkpoints/pi05_base` beforehand and set the training `weight_loader` path locally.
 
-验证 Atom 配置是否可读：
+Verify that the Atom configuration loads.
 
 ```bash
 uv run python -c "from openpi.training import config; [print(n, '->', config.get_config(n).name) for n in ['pi05_atom', 'pi05_atom_finetune', 'pi05_atom_lora_finetune', 'pi05_atom_lora_r64_finetune']]"
 ```
 
-### 4.2 Atom runtime 环境
+### 4.2 Atom runtime
 
-在机器人控制机上：
+On the control host, run the following.
 
 ```bash
 cd /path/to/Dobot-PI05-Finetune
@@ -161,7 +163,7 @@ uv sync --group atom-runtime
 uv pip install -r examples/atom_real/requirements.txt
 ```
 
-`examples/atom_real/requirements.txt` 包含：
+`examples/atom_real/requirements.txt` includes these packages.
 
 ```text
 openpi-client
@@ -173,27 +175,27 @@ h5py
 Pillow
 ```
 
-`atom-runtime` 额外包含：
+`atom-runtime` adds the following.
 
 ```text
 cyclonedds==0.10.5
 ```
 
-如果 `cyclonedds` 安装失败，通常是系统缺少 CycloneDDS C 库。处理方式：
+If `cyclonedds` fails to install, check for a missing CycloneDDS C library.
 
-1. 安装 CycloneDDS 系统库。
-2. 设置 `CYCLONEDDS_HOME` 或 `CMAKE_PREFIX_PATH` 指向 CycloneDDS 安装前缀。
-3. 重新执行 `uv sync --group atom-runtime`。
+1. Install the system CycloneDDS library.
+2. Point `CYCLONEDDS_HOME` or `CMAKE_PREFIX_PATH` to the installation prefix.
+3. Repeat `uv sync --group atom-runtime`.
 
-### 4.3 最小导入检查
+### 4.3 Minimal import tests
 
-训练机：
+Training host
 
 ```bash
 uv run python -c "import jax; from openpi.training import config; print(jax.devices()); print(config.get_config('pi05_atom').name)"
 ```
 
-机器人控制机：
+Control host
 
 ```bash
 uv run python -c "import cv2, numpy, tyro; from openpi_client import websocket_client_policy; print('atom runtime deps ok')"
@@ -201,18 +203,18 @@ uv run python -c "import cv2, numpy, tyro; from openpi_client import websocket_c
 
 ---
 
-## 5. Atom 数据采集约定
+## 5. Atom recording requirements
 
-当前仓库不直接提供完整遥操作采集入口，Pi0.5 训练侧要求你把 Atom 采集结果整理成以下两种输入之一：
+This repository lacks a complete teleoperation recorder. Provide one of these two input formats.
 
-1. raw `collect_data` episode 文件夹。
-2. `.hdf5` / `.h5` episode 文件。
+1. Raw `collect_data` episode folders.
+2. `.hdf5` or `.h5` episode files.
 
-采集程序可以来自 Atom 既有遥操作工具，但输出必须满足本节的数据结构。
+Existing Atom tools are suitable if their output matches the following structures.
 
-### 5.1 raw collect_data 结构
+### 5.1 Raw collect_data
 
-转换脚本支持的 raw 结构为：
+Supported layout
 
 ```text
 collect_data/
@@ -224,7 +226,7 @@ collect_data/
     observation/*.pkl
 ```
 
-每个 `observation/*.pkl` 至少应包含：
+Each `observation/*.pkl` needs at least these entries.
 
 ```python
 {
@@ -233,19 +235,19 @@ collect_data/
 }
 ```
 
-字段映射：
+Field mapping
 
-| raw 字段 | LeRobot 字段 |
+| Raw field | LeRobot field |
 |---|---|
-| `top_left` 或 `top_right` | `observation.images.top` |
+| `top_left` or `top_right` | `observation.images.top` |
 | `wrist_left` | `observation.images.left_wrist` |
 | `wrist_right` | `observation.images.right_wrist` |
 | `obs` | `observation.state` |
 | `action` | `action` |
 
-### 5.2 HDF5 结构
+### 5.2 HDF5
 
-HDF5 转换脚本支持的结构为：
+Supported HDF5 layout
 
 ```text
 episode_xxx.hdf5
@@ -256,25 +258,25 @@ episode_xxx.hdf5
   observations/images/wrist_right(T, Nbytes)
 ```
 
-脚本会先把 HDF5 解包成临时 raw 结构，再复用 raw 转 LeRobot 逻辑。
+The converter extracts a temporary raw layout and reuses the raw conversion path.
 
-### 5.3 数据质量要求
+### 5.3 Data quality
 
-正式训练前建议：
+Before a full run, check the following.
 
-1. 先采集 2 到 5 条短 episode 做 pipeline smoke test。
-2. 每条 episode 的 `observation`、顶部图像、左右腕图像帧数应对齐。
-3. `obs` 和 `action` 必须是 28 维，且无 NaN/Inf。
-4. 顶部相机和腕部相机视角应覆盖任务关键物体、双手和目标区域。
-5. 任务语言描述应固定，例如 `pick and place`，转换、训练和推理使用同一语义。
+1. Record 2–5 short episodes for a smoke test.
+2. Align `observation` and overhead and wrist image counts within each episode.
+3. `obs` and `action` must have 28 finite values each, without NaN or Inf.
+4. Keep objects, hands and targets visible across overhead and wrist views.
+5. Use consistent task wording such as `pick and place` throughout conversion, training and inference.
 
-检查 episode 数量：
+Count episodes.
 
 ```bash
 find /path/to/collect_data -maxdepth 1 -mindepth 1 -type d | wc -l
 ```
 
-检查某条 episode 帧数：
+Count frames in one episode.
 
 ```bash
 find /path/to/collect_data/<episode_id>/observation -name "*.pkl" | wc -l
@@ -285,11 +287,11 @@ find /path/to/collect_data/<episode_id>/wrist_right -name "*.jpg" | wc -l
 
 ---
 
-## 6. Raw / HDF5 转 LeRobot v2.1
+## 6. Convert raw or HDF5 to LeRobot v2.1
 
-### 6.1 为什么必须转换
+### 6.1 Why convert
 
-OpenPI 训练入口基于 LeRobot dataset loader。Atom 原始采集文件夹和 HDF5 文件不能直接被 `scripts/train.py` 稳定读取，因此需要转换为 LeRobot v2.1 数据集：
+OpenPI uses a LeRobot dataset loader. `scripts/train.py` cannot reliably read native Atom directories or HDF5 directly. Convert to LeRobot v2.1 first.
 
 ```text
 Atom raw/HDF5
@@ -299,9 +301,9 @@ Atom raw/HDF5
     -> Pi0.5 training batch
 ```
 
-### 6.2 raw collect_data 转换
+### 6.2 Raw collect_data conversion
 
-推荐命令：
+Recommended command
 
 ```bash
 cd /path/to/Dobot-PI05-Finetune
@@ -318,7 +320,7 @@ uv run examples/atom_real/convert_raw_to_lerobot_2_1.py \
   --overwrite_output
 ```
 
-如果更合适的顶部视角来自 `top_right`：
+If `top_right` provides a better overhead view, use the following.
 
 ```bash
 uv run examples/atom_real/convert_raw_to_lerobot_2_1.py \
@@ -330,7 +332,7 @@ uv run examples/atom_real/convert_raw_to_lerobot_2_1.py \
   --overwrite_output
 ```
 
-快速 smoke test，不编码视频：
+Quick test without video encoding
 
 ```bash
 uv run examples/atom_real/convert_raw_to_lerobot_2_1.py \
@@ -344,18 +346,18 @@ uv run examples/atom_real/convert_raw_to_lerobot_2_1.py \
   --overwrite_output
 ```
 
-常用参数：
+Common options
 
-| 参数 | 默认值 | 说明 |
+| Option | Default | Purpose |
 |---|---|---|
-| `--top_camera` | `top_left` | 可选 `top_left` 或 `top_right`，导出为 `observation.images.top`。 |
-| `--use_videos` / `--no_videos` | `--use_videos` | 正式训练建议使用视频；调试可用 `--no_videos`。 |
-| `--vcodec` | `h264` | 可选 `h264`、`hevc`、`libsvtav1`。 |
-| `--skip_first_frames` | `0` | 跳过 episode 开头若干帧。 |
-| `--min_frames` | `10` | 低于该帧数的 episode 会被跳过。 |
-| `--skip_bad_frames` | true | 遇到坏帧时跳过，调试严格模式可用 `--fail_on_bad_frames`。 |
+| `--top_camera` | `top_left` | Select `top_left` or `top_right` and export as `observation.images.top` |
+| `--use_videos` / `--no_videos` | `--use_videos` | Use video for production training and `--no_videos` for debugging |
+| `--vcodec` | `h264` | Choose `h264`, `hevc` or `libsvtav1` |
+| `--skip_first_frames` | `0` | Skip initial frames |
+| `--min_frames` | `10` | Skip episodes shorter than this |
+| `--skip_bad_frames` | true | Skip bad frames. Use `--fail_on_bad_frames` for strict debugging |
 
-### 6.3 HDF5 转换
+### 6.3 HDF5 conversion
 
 ```bash
 cd /path/to/Dobot-PI05-Finetune
@@ -371,11 +373,11 @@ uv run examples/atom_real/convert_hdf5_to_lerobot_2_1.py \
   --overwrite_output
 ```
 
-HDF5 转换只使用 `top_left` 作为顶部图像来源。如果采集数据中顶部主视角不是 `top_left`，应先整理 HDF5 字段或改用 raw 转换流程。
+HDF5 conversion uses only `top_left` for the overhead view. If the main view differs from `top_left`, reorganize the fields or use raw conversion.
 
-### 6.4 LeRobot 输出结构
+### 6.4 LeRobot output
 
-转换后的数据集根目录大致为：
+Typical dataset root
 
 ```text
 /path/to/lerobot_atom_v21/
@@ -396,13 +398,13 @@ HDF5 转换只使用 `top_left` 作为顶部图像来源。如果采集数据中
     episodes_stats.jsonl
 ```
 
-正式训练时，建议把输出目录放在 Hugging Face LeRobot cache 下，并让 `HF_LEROBOT_HOME` 指向该 cache：
+For training, place output in the Hugging Face LeRobot cache and point `HF_LEROBOT_HOME` there.
 
 ```bash
 export HF_LEROBOT_HOME=/path/to/lerobot_cache
 ```
 
-例如：
+Example
 
 ```text
 $HF_LEROBOT_HOME/your_hf_username/my_atom_dataset/
@@ -410,34 +412,34 @@ $HF_LEROBOT_HOME/your_hf_username/my_atom_dataset/
 
 ---
 
-## 7. 计算 Atom Norm Stats
+## 7. Compute Atom normalization statistics
 
-### 7.1 作用
+### 7.1 Purpose
 
-Pi0.5 会对 proprioceptive state 和 action 做归一化。新 Atom 数据集训练前应计算当前任务数据的 normalization statistics，并确保训练和推理使用同一套 stats。
+Pi0.5 normalizes proprioceptive state and action. Compute task statistics for each new dataset. Training and inference must use the same statistics.
 
-当前脚本：
+Script
 
 ```text
 Dobot-PI05-Finetune/scripts/compute_norm_stats.py
 ```
 
-它会统计：
+Computed fields
 
 ```text
 state
 actions
 ```
 
-并写入：
+Output location
 
 ```text
 assets/<config_name>/<asset_id>/
 ```
 
-### 7.2 计算命令
+### 7.2 Commands
 
-推荐先用少量帧 smoke test：
+Test on a small frame subset first.
 
 ```bash
 cd /path/to/Dobot-PI05-Finetune
@@ -453,7 +455,7 @@ uv run scripts/compute_norm_stats.py \
   --max-frames 1000
 ```
 
-正式计算：
+Full calculation
 
 ```bash
 HF_LEROBOT_HOME=/path/to/lerobot_cache \
@@ -466,42 +468,42 @@ uv run scripts/compute_norm_stats.py \
   --num-workers 2
 ```
 
-预期输出类似：
+Expected output
 
 ```text
 Writing stats to: /path/to/Dobot-PI05-Finetune/assets/pi05_atom_finetune/atom
 ```
 
-### 7.3 注意事项
+### 7.3 Checks
 
-1. `--data.repo-id` 必须与 LeRobot 数据集 `repo_id` 一致。
-2. `--data.assets.asset-id atom` 要与训练和推理配置保持一致。
-3. 如果本地 cache 已有数据且不希望访问 Hugging Face Hub，设置 `HF_HUB_OFFLINE=1`。
-4. 如果 stats 计算报 NaN/Inf，优先检查 raw 数据中的 `obs` 和 `action`。
+1. `--data.repo-id` must match dataset `repo_id`.
+2. Keep `--data.assets.asset-id atom` consistent with training and inference.
+3. Set `HF_HUB_OFFLINE=1` to use a populated local cache without accessing the Hub.
+4. For NaN or Inf, check raw `obs` and `action` first.
 
 ---
 
-## 8. Pi0.5 全参微调
+## 8. Full Pi0.5 fine-tuning
 
-### 8.1 适用场景
+### 8.1 When to use it
 
-全参微调会更新 Pi0.5 模型主体参数，适合以下情况：
+Full fine-tuning updates the model backbone. Consider it under the following conditions.
 
-1. 有充足 GPU 显存或多卡资源。
-2. Atom 任务和 base distribution 差异较大。
-3. 数据量较多，并希望尽可能提高任务性能。
+1. Sufficient GPU memory or multiple GPUs.
+2. Atom task distribution differs substantially from pretraining.
+3. Enough data to optimize task performance.
 
-如果只有单张 RTX 4090 级别 GPU，建议优先尝试 LoRA。
+With one RTX 4090 class GPU, try LoRA first.
 
-### 8.2 关键配置
+### 8.2 Key settings
 
-全参微调配置名：
+Full training configuration name
 
 ```text
 pi05_atom_finetune
 ```
 
-当前配置特征：
+Current settings
 
 ```python
 model = pi0_config.Pi0Config(pi05=True)
@@ -515,17 +517,17 @@ num_train_steps = 20_000
 batch_size = 32
 ```
 
-注意：当前 `config.py` 中的 `weight_loader` 是开发机绝对路径。正式部署前必须确认该路径存在，或改为你的本地 pi05 base checkpoint 路径，例如：
+In `config.py`, `weight_loader` contains an absolute development path. Verify it exists or replace it with a local pi05 base checkpoint before deployment.
 
 ```text
 /path/to/openpi-assets/checkpoints/pi05_base/params
 ```
 
-也可以根据实际网络条件改为可访问的远程路径。
+An accessible remote path also works.
 
 ### 8.3 Smoke training
 
-先跑 50 到 100 step，确认数据、stats、checkpoint、显存链路正确：
+Run 50–100 steps first to verify data, statistics, checkpoints and memory.
 
 ```bash
 cd /path/to/Dobot-PI05-Finetune
@@ -544,7 +546,7 @@ uv run scripts/train.py \
   --overwrite
 ```
 
-### 8.4 正式训练
+### 8.4 Full run
 
 ```bash
 HF_LEROBOT_HOME=/path/to/lerobot_cache \
@@ -562,57 +564,57 @@ uv run scripts/train.py \
   --overwrite
 ```
 
-如果 OOM，按顺序处理：
+For out-of-memory errors, try in order.
 
-1. 降低 `--batch-size`。
-2. 降低 `--num-workers`。
-3. 设置 `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9`。
-4. 使用多卡并配置 `--fsdp-devices`。
-5. 改用 LoRA 微调。
+1. Reduce `--batch-size`.
+2. Reduce `--num-workers`.
+3. Set `XLA_PYTHON_CLIENT_MEM_FRACTION=0.9`.
+4. Use multiple GPUs and configure `--fsdp-devices`.
+5. Switch to LoRA.
 
-### 8.5 输出 checkpoint
+### 8.5 Checkpoints
 
-默认 checkpoint 目录：
+Default directory
 
 ```text
 checkpoints/<config_name>/<exp_name>/<step>/
 ```
 
-示例：
+Example
 
 ```text
 checkpoints/pi05_atom_finetune/atom_full_pick_place_20260609/20000/
 ```
 
-训练完成后应确认 checkpoint 能找到 Atom norm stats：
+Verify that the checkpoint can locate Atom statistics.
 
 ```text
 assets/pi05_atom_finetune/atom/
 ```
 
-或者 checkpoint 中包含等价的 `assets/atom`。
+Alternatively, include equivalent `assets/atom` in the checkpoint.
 
 ---
 
-## 9. Pi0.5 LoRA 微调
+## 9. Pi0.5 LoRA fine-tuning
 
-### 9.1 适用场景
+### 9.1 When to use it
 
-LoRA 微调适合显存有限、希望快速适配 Atom 任务的场景。当前配置会：
+LoRA supports rapid adaptation with limited memory. The configuration performs these steps.
 
-1. 使用 Pi0.5 base checkpoint 初始化。
-2. 在 Gemma / action expert 相关层使用 LoRA variant。
-3. 冻结非 LoRA 参数，只训练 adapter 参数。
-4. 关闭 EMA，减少不必要的训练状态。
+1. Initialize from Pi0.5 base weights.
+2. Use LoRA variants in Gemma and action expert layers.
+3. Freeze non-LoRA weights and train only adapters.
+4. Disable EMA to reduce training state.
 
-### 9.2 配置名称
+### 9.2 Configuration names
 
-| 配置 | 特点 | 建议 |
+| Configuration | Features | Recommendation |
 |---|---|---|
-| `pi05_atom_lora_finetune` | 默认 LoRA rank，显存压力较低。 | 先用作 baseline。 |
-| `pi05_atom_lora_r64_finetune` | r64 LoRA，容量更大。 | baseline 跑通后再尝试。 |
+| `pi05_atom_lora_finetune` | Default rank and lower memory usage | Start here |
+| `pi05_atom_lora_r64_finetune` | Higher-capacity r64 | Try after the baseline works |
 
-当前配置默认：
+Current defaults
 
 ```text
 pi05_atom_lora_finetune:     num_train_steps=20_000, batch_size=8
@@ -638,7 +640,7 @@ uv run scripts/train.py \
   --overwrite
 ```
 
-### 9.4 LoRA 正式训练
+### 9.4 Full LoRA run
 
 ```bash
 HF_LEROBOT_HOME=/path/to/lerobot_cache \
@@ -656,7 +658,7 @@ uv run scripts/train.py \
   --overwrite
 ```
 
-r64 训练示例：
+r64 example
 
 ```bash
 HF_LEROBOT_HOME=/path/to/lerobot_cache \
@@ -674,26 +676,26 @@ uv run scripts/train.py \
   --overwrite
 ```
 
-### 9.5 LoRA 配置检查
+### 9.5 Check LoRA settings
 
 ```bash
 uv run python -c "from openpi.training import config; cfg=config.get_config('pi05_atom_lora_finetune'); print(cfg.name); print(cfg.model); print(cfg.freeze_filter); print(cfg.ema_decay)"
 ```
 
-应确认：
+Confirm the following.
 
-1. `model` 中使用 `gemma_2b_lora` 和 `gemma_300m_lora`。
-2. `freeze_filter` 冻结非 LoRA 参数。
+1. `model` uses `gemma_2b_lora` and `gemma_300m_lora`.
+2. `freeze_filter` freezes non-LoRA parameters.
 3. `ema_decay=None`。
-4. `repo_id` 和 `asset_id` 指向当前 Atom 数据集和 stats。
+4. `repo_id` and `asset_id` reference the current Atom data and statistics.
 
 ---
 
-## 10. Policy Server 部署
+## 10. Deploy the policy server
 
 ### 10.1 Base smoke test
 
-在 GPU 服务器上启动默认 Atom policy：
+Launch the default Atom policy on the GPU server.
 
 ```bash
 cd /path/to/Dobot-PI05-Finetune
@@ -703,7 +705,7 @@ uv run scripts/serve_policy.py \
   --port 8000
 ```
 
-等价 checkpoint 形式：
+Equivalent checkpoint command
 
 ```bash
 uv run scripts/serve_policy.py policy:checkpoint \
@@ -712,16 +714,16 @@ uv run scripts/serve_policy.py policy:checkpoint \
   --port 8000
 ```
 
-当前 `scripts/serve_policy.py` 中，Atom 默认 checkpoint 为：
+In `scripts/serve_policy.py`, the default Atom checkpoint is shown below.
 
 ```text
 config = pi05_atom
 dir    = openpi-assets/checkpoints/pi05_base
 ```
 
-### 10.2 加载训练好的 Atom checkpoint
+### 10.2 Load a trained Atom checkpoint
 
-全参 checkpoint 示例：
+Full checkpoint example
 
 ```bash
 uv run scripts/serve_policy.py policy:checkpoint \
@@ -730,7 +732,7 @@ uv run scripts/serve_policy.py policy:checkpoint \
   --port 8000
 ```
 
-LoRA checkpoint 示例：
+LoRA checkpoint example
 
 ```bash
 uv run scripts/serve_policy.py policy:checkpoint \
@@ -739,16 +741,16 @@ uv run scripts/serve_policy.py policy:checkpoint \
   --port 8000
 ```
 
-如果 checkpoint 没有内置 assets，确保 server 进程能访问：
+For checkpoints without assets, ensure the server can access the following path.
 
 ```text
 assets/pi05_atom_finetune/atom
 assets/pi05_atom_lora_finetune/atom
 ```
 
-### 10.3 调试记录和诊断
+### 10.3 Recording and diagnostics
 
-记录 policy 输入输出：
+Record policy inputs and outputs.
 
 ```bash
 uv run scripts/serve_policy.py policy:checkpoint \
@@ -758,7 +760,7 @@ uv run scripts/serve_policy.py policy:checkpoint \
   --record
 ```
 
-开启 policy diagnostics：
+Enable diagnostics.
 
 ```bash
 uv run scripts/serve_policy.py policy:checkpoint \
@@ -771,9 +773,9 @@ uv run scripts/serve_policy.py policy:checkpoint \
 
 ---
 
-## 11. Atom Real Client 推理
+## 11. Atom real client inference
 
-### 11.1 推理入口
+### 11.1 Entry point
 
 Atom real client：
 
@@ -781,17 +783,17 @@ Atom real client：
 Dobot-PI05-Finetune/examples/atom_real/main.py
 ```
 
-运行时会：
+At runtime the client performs these steps.
 
-1. 连接 websocket policy server。
-2. 读取 server metadata，包括可选 `reset_pose`。
-3. 创建 `AtomRealEnvironment`。
-4. 通过 `ActionChunkBroker` 获取 action chunk。
-5. 按 `control_hz` 执行动作。
+1. Connect to the WebSocket policy server.
+2. Read server metadata including optional `reset_pose`.
+3. Create `AtomRealEnvironment`.
+4. Request action chunks via `ActionChunkBroker`.
+5. Execute actions according to `control_hz`.
 
-### 11.2 使用 UVC/OpenCV 顶部相机
+### 11.2 UVC/OpenCV overhead camera
 
-如果顶部相机是 `/dev/videoX`：
+For overhead device `/dev/videoX`, use the following.
 
 ```bash
 cd /path/to/Dobot-PI05-Finetune
@@ -811,7 +813,7 @@ python -m examples.atom_real.main \
   --max-episode-steps 1000
 ```
 
-示例：
+Example
 
 ```bash
 python -m examples.atom_real.main \
@@ -823,9 +825,9 @@ python -m examples.atom_real.main \
   --camera-right-wrist-serial 2345678901
 ```
 
-### 11.3 使用 RealSense 顶部相机
+### 11.3 RealSense overhead camera
 
-如果顶部相机也是 RealSense，省略 `--camera-top-id`，传入 `--camera-top-serial`：
+For RealSense omit `--camera-top-id` and provide `--camera-top-serial`.
 
 ```bash
 python -m examples.atom_real.main \
@@ -839,79 +841,79 @@ python -m examples.atom_real.main \
   --action-horizon 25
 ```
 
-### 11.4 关键参数
+### 11.4 Key options
 
-| 参数 | 默认值 | 说明 |
+| Option | Default | Purpose |
 |---|---:|---|
-| `--action-horizon` | `25` | 每次从 policy 获取的 action chunk 长度。 |
-| `--control-hz` | `20.0` | client 控制频率。首次真机建议先降到 5 到 10。 |
-| `--num-episodes` | `1` | 运行 episode 数量。 |
-| `--max-episode-steps` | `1000` | 单条 episode 最大步数。 |
-| `--render-height` / `--render-width` | `224` / `224` | 发送给 policy 的图像尺寸。 |
-| `--max-joint-delta` | `0.17` | 手臂关节单步跳变阈值，超过则平滑过渡。 |
-| `--ramp-step` | `0.01` | 平滑过渡每步参考步长。 |
-| `--ramp-max-steps` | `100` | 单次平滑过渡最大步数。 |
-| `--enable-upper-control-on-connect` | `True` | client 连接后自动切入上肢控制。 |
-| `--disable-upper-control-on-close` | `True` | client 退出时自动关闭上肢控制。 |
+| `--action-horizon` | `25` | Number of actions per policy request |
+| `--control-hz` | `20.0` | Client control frequency. Start at 5–10 on hardware |
+| `--num-episodes` | `1` | Episode count |
+| `--max-episode-steps` | `1000` | Maximum steps per episode |
+| `--render-height` / `--render-width` | `224` / `224` | Image size sent to the policy |
+| `--max-joint-delta` | `0.17` | Arm joint jump threshold for smoothing |
+| `--ramp-step` | `0.01` | Reference increment during smoothing |
+| `--ramp-max-steps` | `100` | Maximum steps per transition |
+| `--enable-upper-control-on-connect` | `True` | Automatically enable upper-body control on connection |
+| `--disable-upper-control-on-close` | `True` | Automatically disable upper-body control on exit |
 
-### 11.5 AtomRealEnvironment 安全逻辑
+### 11.5 AtomRealEnvironment safeguards
 
-`examples/atom_real/env.py` 包含以下保护：
+`examples/atom_real/env.py` applies these checks.
 
-1. 连接时等待 Atom 上肢、手部和主状态 DDS 消息就绪。
-2. 检查 `main_nodes_state` 中的关节、伺服、EtherCAT/CAN 错误状态。
-3. 推理 action 必须是 28 维且无 NaN/Inf。
-4. 对手臂关节维度做跳变检测，超过 `max_joint_delta` 时执行平滑过渡。
-5. 退出时释放相机，并可自动关闭上肢控制。
+1. Wait for upper-body, hand and main-state DDS messages at connection.
+2. Check `main_nodes_state` for joint, servo and EtherCAT/CAN faults.
+3. Require exactly 28 finite action values.
+4. Smooth arm jumps exceeding `max_joint_delta`.
+5. Release cameras on exit and optionally disable upper-body control.
 
-首次真机验证建议：
+For the first hardware run, follow these precautions.
 
-1. 空场景、低风险姿态下验证。
-2. 设置 `--control-hz 5` 或 `--control-hz 10`。
-3. 设置较小 `--max-episode-steps`，例如 100。
-4. 手保持在急停附近。
-5. 先确认 action 无明显跳变，再放入任务物体。
-
----
-
-## 12. 推理成功标准
-
-最低成功标准：
-
-1. policy server 能启动，并输出 host/ip 日志。
-2. Atom client 能连接 server 并读取 metadata。
-3. client observation 包含 28 维 `observation.state`。
-4. client observation 至少包含 `observation.images.top`，正式任务建议同时包含左右腕图像。
-5. policy 返回 `actions`，每步 action 是 28 维且无 NaN/Inf。
-6. Atom 上肢、灵巧手、头部动作方向与训练数据约定一致。
-7. 动作平滑，无异常大幅跳变。
-8. `prompt` 与训练数据中的 `task` 语义一致。
-
-任务成功标准：
-
-1. 固定初始分布下，机器人能完成目标操作。
-2. 连续多次运行成功率达到项目要求。
-3. 失败样本可被归因到数据分布、相机遮挡、动作延迟、模型能力或硬件异常等明确类别。
+1. Use an empty scene and a low-risk pose.
+2. Set `--control-hz 5` or `--control-hz 10`.
+3. Use a small `--max-episode-steps` such as 100.
+4. Keep a hand near the emergency stop.
+5. Verify actions have no large jumps before adding objects.
 
 ---
 
-## 13. 常见问题排查
+## 12. Success criteria
 
-### 13.1 找不到 Atom 训练配置
+Minimum checks
 
-现象：
+1. The server starts and logs host/IP.
+2. The Atom client connects and reads metadata.
+3. Client observations include 28-dimensional `observation.state`.
+4. Include at least `observation.images.top` and preferably both wrist views.
+5. The policy returns `actions` with 28 finite action values per step.
+6. Arm, hand and head motion directions match training.
+7. Movement is smooth without large jumps.
+8. `prompt` agrees in meaning with training `task`.
+
+Task-level checks
+
+1. The robot completes the operation from the specified initial distribution.
+2. Repeated trials meet the project's success target.
+3. Failures can be classified by data distribution, occlusion, latency, model limitations or hardware faults.
+
+---
+
+## 13. Troubleshooting
+
+### 13.1 Missing Atom training configuration
+
+Symptom
 
 ```text
 Unknown config: pi05_atom_finetune
 ```
 
-处理：
+Resolution
 
 ```bash
 uv run python -c "from openpi.training import config; print([c.name for c in config._CONFIGS if 'atom' in c.name])"
 ```
 
-应包含：
+Expected entries
 
 ```text
 pi05_atom
@@ -920,176 +922,175 @@ pi05_atom_lora_finetune
 pi05_atom_lora_r64_finetune
 ```
 
-如果缺失，说明当前代码不是本文对应版本。
+Missing entries indicate a different code revision.
 
-### 13.2 Base checkpoint 路径不存在
+### 13.2 Missing base checkpoint
 
-现象：
+Symptom
 
 ```text
 FileNotFoundError: ... /home/dobot/gbw/openpi-assets/checkpoints/pi05_base/params
 ```
 
-处理：
+Resolution
 
-1. 下载或复制 `pi05_base` checkpoint。
-2. 修改 `src/openpi/training/config.py` 中 Atom configs 的 `CheckpointWeightLoader` 路径。
-3. 或在部署环境中创建正确的 checkpoint 路径。
+1. Download or copy the `pi05_base` checkpoint.
+2. In `src/openpi/training/config.py` update the Atom configurations' `CheckpointWeightLoader` path.
+3. Alternatively create the expected checkpoint path on the host.
 
-正式交付不建议保留个人开发机绝对路径。
+Remove machine-specific absolute paths before delivery.
 
-### 13.3 LeRobot dataset 加载失败
+### 13.3 LeRobot dataset fails to load
 
-常见原因：
+Likely causes
 
-1. `HF_LEROBOT_HOME` 没有指向数据集 cache。
-2. `repo_id` 与实际目录不一致。
-3. 转换脚本输出不完整，缺少 `meta/info.json` 或 parquet。
-4. LeRobot 版本不匹配。
-5. camera key 不符合 `observation.images.top/left_wrist/right_wrist`。
+1. `HF_LEROBOT_HOME` does not point to the cache.
+2. `repo_id` differs from the directory.
+3. Incomplete conversion with missing `meta/info.json` or parquet.
+4. Incompatible LeRobot version.
+5. Camera keys differ from `observation.images.top/left_wrist/right_wrist`.
 
-排查：
+Check with the following command.
 
 ```bash
 find ${HF_LEROBOT_HOME:-$HOME/.cache/huggingface/lerobot} -maxdepth 4 -type f | grep "my_atom_dataset" | head
 ```
 
-### 13.4 state/action 维度错误
+### 13.4 State or action shape mismatch
 
-现象：
+Symptom
 
 ```text
 Expected state dim >= 28
 Expected action length 28
 ```
 
-处理：
+Resolution
 
-1. 检查 raw `observation/*.pkl` 中 `obs` 和 `action` 是否为 28 维。
-2. 检查 HDF5 中 `observations/qpos` 和 `action` 是否为 `(T, 28)`。
-3. 确认维度顺序为 `left_arm(7), left_hand(6), right_arm(7), right_hand(6), head(2)`。
+1. In raw `observation/*.pkl` check that `obs` and `action` have 28 dimensions.
+2. Verify HDF5 `observations/qpos` and `action` have shape `(T, 28)`.
+3. Check ordering against `left_arm(7), left_hand(6), right_arm(7), right_hand(6), head(2)`.
 
-### 13.5 三路相机打不开
+### 13.5 Camera startup fails
 
-处理：
+Resolution
 
-1. RealSense 相机检查：
+1. Check RealSense cameras.
 
 ```bash
 rs-enumerate-devices
 ```
 
-2. UVC/OpenCV 顶部相机检查：
+2. Check UVC/OpenCV overhead input.
 
 ```bash
 ls -l /dev/video*
 ```
 
-3. 确认没有其他进程占用相机。
-4. 降低相机分辨率或帧率，排查 USB 带宽不足。
-5. 确认顶部相机模式：UVC 用 `--camera-top-id`，RealSense 用 `--camera-top-serial`。
+3. Close other camera clients.
+4. Lower resolution or frame rate to check USB bandwidth.
+5. Use `--camera-top-id` for UVC or `--camera-top-serial` for RealSense.
 
-### 13.6 CycloneDDS 安装或运行失败
+### 13.6 CycloneDDS installation or runtime failure
 
-现象：
+Symptom
 
 ```text
 Failed building wheel for cyclonedds
 ```
 
-或运行时无法建立 DDS 通信。
+DDS may also fail to connect at runtime.
 
-处理：
+Resolution
 
-1. 安装 CycloneDDS C 库。
-2. 设置：
+1. Install the CycloneDDS C library.
+2. Set the following.
 
 ```bash
 export CYCLONEDDS_HOME=/path/to/cyclonedds
 export CMAKE_PREFIX_PATH=/path/to/cyclonedds:$CMAKE_PREFIX_PATH
 ```
 
-3. 重新执行：
+3. Retry installation.
 
 ```bash
 uv sync --group atom-runtime
 ```
 
-### 13.7 Atom 报警或状态未就绪
+### 13.7 Atom alarm or state unavailable
 
-现象：
+Symptom
 
 ```text
 Atom robot state did not become ready in time.
 Atom robot reports active alarm state.
 ```
 
-处理：
+Resolution
 
-1. 确认 Atom 机器人上电、急停释放、主控正常。
-2. 清除机器人报警。
-3. 确认 DDS 网络配置正确。
-4. 确认没有其他程序占用上肢控制。
-5. 单独运行 Atom 原厂或既有工具确认上肢状态正常。
+1. Verify power, released emergency stop and normal controller operation.
+2. Resolve and clear alarms.
+3. Check DDS network settings.
+4. Release upper-body control in other applications.
+5. Verify upper-body status independently with existing Atom tools.
 
-### 13.8 推理动作异常
+### 13.8 Unexpected motion
 
-检查顺序：
+Check in order.
 
-1. `prompt` 是否与训练任务一致。
-2. checkpoint 是否为对应 Atom 数据训练得到。
-3. norm stats 是否为同一数据集计算得到。
-4. 三路相机视角是否与训练时一致。
-5. state/action 维度顺序是否被采集或转换脚本改错。
-6. `control_hz` 是否高于实际推理和网络能力。
-7. `max_joint_delta` 是否过大或过小。
+1. Does `prompt` match the training task?
+2. Was the checkpoint trained on the intended Atom data?
+3. Did statistics come from the same dataset?
+4. Do all three viewpoints match training?
+5. Did recording or conversion reorder state or action values?
+6. Does `control_hz` exceed inference or network capacity?
+7. Is `max_joint_delta` too large or small?
 
 ---
 
-## 14. 关键文件索引
+## 14. File reference
 
-| 文件 | 作用 |
+| File | Purpose |
 |---|---|
-| `README.md` | 项目概览，说明当前仓库包含 Atom / Xtrainer 适配。 |
-| `pyproject.toml` | Python、JAX、LeRobot、atom-runtime 依赖版本。 |
-| `src/openpi/training/config.py` | `pi05_atom*` 训练和推理配置。 |
-| `src/openpi/policies/atom_policy.py` | Atom 28 维状态/动作和三路图像 transform。 |
-| `scripts/compute_norm_stats.py` | 计算 state/action normalization statistics。 |
-| `scripts/train.py` | JAX 训练入口。 |
-| `scripts/train_pytorch.py` | PyTorch 训练入口，本文以 JAX 为主。 |
-| `scripts/serve_policy.py` | websocket policy server 入口。 |
-| `docs/remote_inference.md` | OpenPI 远程推理说明。 |
-| `docs/norm_stats.md` | normalization statistics 说明。 |
-| `examples/atom_real/README.md` | Atom 示例简要说明。 |
-| `examples/atom_real/convert_raw_to_lerobot_2_1.py` | Atom raw collect_data 转 LeRobot v2.1。 |
-| `examples/atom_real/convert_hdf5_to_lerobot_2_1.py` | Atom HDF5 转 LeRobot v2.1。 |
-| `examples/atom_real/main.py` | Atom real client 主入口。 |
-| `examples/atom_real/env.py` | Atom real environment，相机、状态、动作、安全逻辑。 |
-| `examples/atom_real/hardware/atom_upper_control.py` | Atom 上肢和灵巧手控制封装。 |
-| `examples/atom_real/hardware/robot_control_dds/` | Atom DDS 控制代码。 |
+| `README.md` | Project overview and Atom and Xtrainer adaptations |
+| `pyproject.toml` | Python, JAX, LeRobot and atom-runtime versions |
+| `src/openpi/training/config.py` | `pi05_atom*` training and inference configuration |
+| `src/openpi/policies/atom_policy.py` | 28-dimensional state and action and three-image transform |
+| `scripts/compute_norm_stats.py` | Normalization statistics for state and action |
+| `scripts/train.py` | JAX training |
+| `scripts/train_pytorch.py` | PyTorch training. This guide uses JAX |
+| `scripts/serve_policy.py` | WebSocket policy server |
+| `docs/remote_inference.md` | OpenPI remote inference guide |
+| `docs/norm_stats.md` | Normalization guide |
+| `examples/atom_real/README.md` | Atom example notes |
+| `examples/atom_real/convert_raw_to_lerobot_2_1.py` | Raw Atom collect_data to LeRobot v2.1 |
+| `examples/atom_real/convert_hdf5_to_lerobot_2_1.py` | Atom HDF5 to LeRobot v2.1 |
+| `examples/atom_real/main.py` | Atom hardware client |
+| `examples/atom_real/env.py` | Cameras, state, actions and safety logic |
+| `examples/atom_real/hardware/atom_upper_control.py` | Upper-body and hand control wrapper |
+| `examples/atom_real/hardware/robot_control_dds/` | Atom DDS control |
 
 ---
 
-## 15. 最小验收清单
+## 15. Acceptance checklist
 
-部署完成前逐项确认：
+Verify each item before deployment.
 
-1. `uv sync` 和 `uv pip install -e .` 成功。
-2. `pi05_atom`、`pi05_atom_finetune`、`pi05_atom_lora_finetune` 配置可读取。
-3. Pi0.5 base checkpoint 路径存在，且 `params` 可加载。
-4. Atom raw 或 HDF5 数据满足 28 维 state/action 约定。
-5. raw/HDF5 数据成功转换为 LeRobot v2.1。
-6. `HF_LEROBOT_HOME` 指向正确数据 cache。
-7. norm stats 已写入 `assets/<config_name>/atom`。
-8. 全参或 LoRA smoke training 能保存 checkpoint。
-9. 正式训练 checkpoint 能被 `scripts/serve_policy.py` 加载。
-10. policy server 端口可被机器人控制机访问。
-11. 机器人控制机可导入 `openpi_client`、`cv2`、`pyrealsense2`。
-12. Atom DDS runtime 可连接，并能读取上肢、手部、主状态消息。
-13. 顶部相机和左右腕相机能正常读帧。
-14. Atom real client 能收到 server metadata。
-15. 推理 observation 包含 28 维 state 和正确图像 key。
-16. policy 返回 28 维 action，且无 NaN/Inf。
-17. 真机低频、短步数测试动作平滑，无异常跳变。
-18. 完整任务验证结果已记录，并保留失败样本用于后续数据迭代。
-
+1. `uv sync` and `uv pip install -e .` complete successfully.
+2. Configurations `pi05_atom`, `pi05_atom_finetune` and `pi05_atom_lora_finetune` load.
+3. Base checkpoint exists and `params` loads.
+4. Raw or HDF5 data meets the 28-dimensional contract.
+5. Conversion to LeRobot v2.1 succeeds.
+6. `HF_LEROBOT_HOME` points to the correct cache.
+7. Statistics exist under `assets/<config_name>/atom`.
+8. A short full or LoRA run saves a checkpoint.
+9. `scripts/serve_policy.py` loads the final checkpoint.
+10. The control host reaches the policy server port.
+11. The control host imports `openpi_client`, `cv2` and `pyrealsense2`.
+12. Atom DDS connects and receives upper-body, hand and main-state messages.
+13. All three cameras deliver frames.
+14. The client receives metadata.
+15. Observations contain the 28-dimensional state and correct image keys.
+16. Each action contains 28 finite values.
+17. A short low-frequency hardware test runs smoothly.
+18. Record task results and keep failed trials for future data improvements.
